@@ -8,11 +8,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import cast
 
 import yaml
+
+from parity import html_report
 
 ROOT = Path(__file__).parent.parent
 
@@ -22,6 +25,7 @@ class Result:
     scenario: str
     status: str
     message: str = ""
+    module: str = ""
 
 
 def request(base: str, method: str, path: str, body: dict[str, object] | None = None) -> tuple[int, object]:
@@ -111,24 +115,33 @@ def reset_services(spec: dict[str, object], bases: dict[str, str]) -> None:
             raise RuntimeError(f"reset failed for {service}: HTTP {status}")
 
 
+def resolve_probe(probes: dict[str, dict[str, object]], probe: str) -> tuple[str, list[str]]:
+    """Match the longest dotted probe name, leaving the identifier and field segments."""
+    parts = probe.split(".")
+    for size in range(len(parts) - 1, 0, -1):
+        name = ".".join(parts[:size])
+        if name in probes:
+            return name, parts[size:]
+    return "", []
+
+
 def check_probes(
     spec: dict[str, object], expected: dict[str, str], bases: dict[str, str]
 ) -> str:
     probes = cast(dict[str, dict[str, object]], spec.get("probes", {}))
     for probe, wanted in expected.items():
-        parts = probe.split(".")
-        prefix = parts[0]
-        if prefix not in probes:
+        name, segments = resolve_probe(probes, probe)
+        if not name:
             return f"probe {probe} has no declarative routes.yaml definition"
-        definition = probes[prefix]
-        if len(parts) < 3:
-            return f"probe {probe} is missing an identifier and field"
-        field_name = ".".join(parts[2:])
+        definition = probes[name]
+        if not segments:
+            return f"probe {probe} is missing an identifier"
+        field_name = ".".join(segments[1:]) or "value"
         fields = cast(dict[str, dict[str, object]], definition.get("fields", {}))
         if field_name not in fields:
             return f"probe {probe} has no declarative field mapping"
         field = fields[field_name]
-        target = str(definition["url"]).replace("{id}", parts[1])
+        target = str(definition["url"]).replace("{id}", segments[0])
         try:
             status, data = request(bases[str(definition["service"])], "GET", target)
         except (urllib.error.URLError, TimeoutError) as error:
@@ -137,6 +150,12 @@ def check_probes(
             actual = "true" if status == 200 else "false" if status == 404 else f"HTTP {status}"
         elif status // 100 != 2:
             return f"probe {probe} returned HTTP {status}"
+        elif field.get("count"):
+            try:
+                items = cast(list[object], pointer(data, str(field.get("from", "/"))))
+                actual = str(len(items))
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                return f"probe {probe} extraction failed: {error}"
         else:
             try:
                 actual = normalize(pointer(data, str(field["from"])), str(field["normalize"]))
@@ -159,6 +178,7 @@ def run(args: argparse.Namespace) -> list[Result]:
     bases = {
         "policy": args.base_url_policy.rstrip("/"),
         "intake": args.base_url_intake.rstrip("/"),
+        "settlement": args.base_url_settlement.rstrip("/"),
     }
     reset_services(spec, bases)
     modules = cast(dict[str, str], spec["modules"])
@@ -168,7 +188,7 @@ def run(args: argparse.Namespace) -> list[Result]:
         scenario = entry["scenario"]
         module = entry["module"]
         if modules.get(module) != "extracted":
-            results.append(Result(scenario, "SKIP (not yet extracted)"))
+            results.append(Result(scenario, "SKIP (not yet extracted)", module=module))
             continue
         transcript = cast(
             dict[str, object],
@@ -178,7 +198,12 @@ def run(args: argparse.Namespace) -> list[Result]:
         route_path, query = parse_path(str(request_data["path"]))
         if route_path not in routes:
             results.append(
-                Result(scenario, "FAIL", f"route {route_path} has no declarative routes.yaml definition")
+                Result(
+                    scenario,
+                    "FAIL",
+                    f"route {route_path} has no declarative routes.yaml definition",
+                    module=module,
+                )
             )
             continue
         route = routes[route_path]
@@ -201,14 +226,19 @@ def run(args: argparse.Namespace) -> list[Result]:
                 bases[str(route["service"])], str(route["method"]), target, body or None
             )
         except (urllib.error.URLError, TimeoutError) as error:
-            results.append(Result(scenario, "FAIL", f"request failed: {error}"))
+            results.append(Result(scenario, "FAIL", f"request failed: {error}", module=module))
             continue
         expected = cast(dict[str, object], transcript["expected"])
         try:
             expected_class = expected_status_class(route, expected)
             if actual_status // 100 != expected_class:
                 results.append(
-                    Result(scenario, "FAIL", f"status {actual_status} != expected {expected_class}xx")
+                    Result(
+                        scenario,
+                        "FAIL",
+                        f"status {actual_status} != expected {expected_class}xx",
+                        module=module,
+                    )
                 )
                 continue
             try:
@@ -222,6 +252,7 @@ def run(args: argparse.Namespace) -> list[Result]:
                         scenario,
                         "FAIL",
                         f"validation errors {actual_errors} != legacy {expected_errors}",
+                        module=module,
                     )
                 )
                 continue
@@ -237,18 +268,38 @@ def run(args: argparse.Namespace) -> list[Result]:
                     None,
                 )
                 if mismatch:
-                    results.append(Result(scenario, "FAIL", mismatch))
+                    results.append(Result(scenario, "FAIL", mismatch, module=module))
                     continue
             probe_error = check_probes(spec, cast(dict[str, str], expected["db_state"]), bases)
         except (KeyError, IndexError, TypeError, ValueError) as error:
             probe_error = f"declarative extraction failed: {error}"
-        results.append(Result(scenario, "FAIL", probe_error) if probe_error else Result(scenario, "PASS"))
+        results.append(
+            Result(scenario, "FAIL", probe_error, module=module)
+            if probe_error
+            else Result(scenario, "PASS", module=module)
+        )
     return results
 
 
 def write_report(results: list[Result], summary: str) -> None:
+    modules = cast(
+        dict[str, str],
+        yaml.safe_load((ROOT / "parity/routes.yaml").read_text())["modules"],
+    )
     report = {
-        "results": [result.__dict__ for result in results],
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace(
+            "+00:00", "Z"
+        ),
+        "modules": modules,
+        "results": [
+            {
+                "scenario": result.scenario,
+                "module": result.module,
+                "status": result.status,
+                "message": result.message,
+            }
+            for result in results
+        ],
         "summary": {
             status: sum(
                 result.status == status
@@ -260,6 +311,7 @@ def write_report(results: list[Result], summary: str) -> None:
         },
     }
     (ROOT / "parity/report.json").write_text(json.dumps(report, indent=2) + "\n")
+    html_report.write(report, ROOT / "parity/report.html")
     rows = "\n".join(
         f"| {result.scenario} | {result.status} | {result.message} |" for result in results
     )
@@ -272,6 +324,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url-policy", default=os.getenv("BASE_URL_POLICY", "http://localhost:8081"))
     parser.add_argument("--base-url-intake", default=os.getenv("BASE_URL_INTAKE", "http://localhost:8082"))
+    parser.add_argument(
+        "--base-url-settlement", default=os.getenv("BASE_URL_SETTLEMENT", "http://localhost:8083")
+    )
     parser.add_argument("--module")
     parser.add_argument("--scenario")
     args = parser.parse_args()
